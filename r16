@@ -1,0 +1,1604 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Lights, fans and Fn keys for the Thunderobot R16. Opens the window when run without arguments."""
+import argparse, colorsys, copy, glob, json, math, os, re, select, shutil, signal, struct, subprocess, sys, threading, time
+
+SYS = os.environ.get("R16_SYS", "/sys/bus/wmi/drivers/r16ctl/*/")
+POWER_SUPPLY = os.environ.get("R16_POWER_SUPPLY", "/sys/class/power_supply")
+POWER_TOOL = os.environ.get("R16_POWER_TOOL", "system76-power")
+EVENTS = os.environ.get("R16_EVENTS", "/sys/bus/wmi/drivers/r16ctl-events/*/events")
+COSMIC = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "cosmic")
+WALLPAPERS = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")),
+                      "cosmic/com.system76.CosmicBackground/v1/wallpapers")
+RANDR = os.environ.get("R16_RANDR", "cosmic-randr")
+RFKILL = shutil.which("rfkill") or "/usr/sbin/rfkill"
+CAMERA = os.environ.get("R16_CAMERA", "/sys/bus/usb/devices/*")
+CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "thunderobot-r16.json")
+ZONES = {"left": 5, "center": 4, "right": 3}
+LOGO = 0  # zone 0 may affect everything: write it before the keyboard
+EFFECTS = {"static": 1, "breathe": 3, "cycle": 6, "ambilight": 7, "spectrum": 1, "theme": 1, "wallpaper": 1}
+LOGO_EFFECTS = ["static", "breathe", "cycle", "spectrum", "theme", "wallpaper"]
+# spectrum: the firmware breathes and the daemon changes the color every STEP seconds;
+# a continuous stream of keyboard commands makes the logo flicker
+LAP, STEP = 300, 20
+TEMPS = [30, 40, 50, 60, 70, 80, 90, 100]
+FAN_PROFILES = {
+    "auto": None,
+    "quiet": [30, 30, 30, 35, 45, 60, 100, 100],
+    "balanced": [30, 30, 35, 45, 60, 80, 100, 100],
+    "strong": [45, 50, 60, 70, 85, 100, 100, 100],
+    "max": [100] * 8,
+    "custom": None,
+}
+# left, center, right, logo, effect
+COLORS = {
+    "Rainbow": ("ff0000", "00ff00", "0000ff", "ff00ff", "cycle"),
+    "Spectrum": ("ff0000", "00ff00", "0000ff", "ff00ff", "spectrum"),
+    "RGB": ("ff0000", "00ff00", "0000ff", "ff0000", "static"),
+    "Gamer": ("ff0000", "ff0000", "ff0000", "ff0000", "static"),
+    "Cyberpunk": ("ff00aa", "8000ff", "00e5ff", "ff00aa", "static"),
+    "Fire": ("ff0000", "ff3c00", "ff9000", "ff3c00", "breathe"),
+    "Ocean": ("0020ff", "0080ff", "00ffd0", "0080ff", "static"),
+    "Aurora": ("00ff60", "00ffc8", "7000ff", "00ff60", "breathe"),
+    "Sunset": ("ff4000", "ff0060", "8000ff", "ff4000", "static"),
+    "Forest": ("20ff00", "00ff40", "a0ff00", "20ff00", "static"),
+    "Matrix": ("00ff00", "00ff00", "00ff00", "00ff00", "breathe"),
+    "Candy": ("ff40a0", "c040ff", "40c0ff", "ff40a0", "static"),
+    "Mexico": ("00a030", "ffffff", "ff0000", "00a030", "static"),
+    "Ice": ("80e0ff", "ffffff", "80e0ff", "80e0ff", "static"),
+    "Gold": ("ffb000", "ff9000", "ffb000", "ffb000", "static"),
+    "White": ("ffffff", "ffffff", "ffffff", "ffffff", "static"),
+}
+KEYS = ("left", "center", "right", "logo", "mode", "logo_mode")
+# red and green gain in the right zone (for worn blue LEDs), at 128 and 255
+CALIBRATION = {"r": [1.0, 1.0], "g": [1.0, 1.0]}
+# usage mode: name, power profile and firmware power mode (0 high, 1 gaming, 2 office)
+MODES = {
+    "saver": ("Power saver", "battery", 2),
+    "balanced": ("Balanced", "balanced", 2),
+    "gaming": ("Gaming", "performance", 1),
+    "high": ("High performance", "performance", 0),
+}
+
+
+def mode_lights(n, brightness=2, logo_brightness=2):
+    return {**dict(zip(KEYS, (*COLORS[n], COLORS[n][4]))), "brightness": brightness, "logo_brightness": logo_brightness}
+
+
+BASE = {
+    "usage": "high",
+    "previous": None,  # mode to return to when the charger is plugged in
+    "auto_battery": True,
+    "win_lock": False,
+    "breath": 0,  # seconds of one firmware breath; 0 if not measured
+    "usages": {
+        "saver": {"profile": "auto", "lights": {**mode_lights("Gamer", 1, 0), **dict.fromkeys(ZONES, "ff6000")}},
+        "balanced": {"profile": "auto", "lights": mode_lights("Spectrum")},
+        "gaming": {"profile": "balanced", "lights": mode_lights("Gamer")},
+        "high": {"profile": "strong", "lights": mode_lights("Fire")},
+    },
+    "profiles": {},
+    "calibration": CALIBRATION,
+    "lights": {"left": "00ffff", "center": "00ffff", "right": "00ffff", "mode": "static", "brightness": 2,
+              "logo": "00ffff", "logo_mode": "static", "logo_brightness": 2},
+    "fans": {"profile": "auto", "curve": FAN_PROFILES["balanced"]},
+}
+
+
+def color_ok(c):
+    return isinstance(c, str) and re.fullmatch(r"[0-9a-fA-F]{6}", c)
+
+
+def load_lights(d, light):
+    for z in (*ZONES, "logo"):
+        if color_ok(d.get(z)):
+            light[z] = d[z]
+    for k, allowed in (("mode", EFFECTS), ("logo_mode", LOGO_EFFECTS), ("brightness", (0, 1, 2)), ("logo_brightness", (0, 1, 2))):
+        if d.get(k) in allowed:
+            light[k] = d[k]
+
+
+def load_conf():
+    c = copy.deepcopy(BASE)
+    try:
+        with open(CONF) as f:
+            d = json.load(f)
+        light, fans = d.get("lights", {}), d.get("fans", {})
+        load_lights(light, c["lights"])
+        for n, q in d.get("usages", {}).items():
+            if n in MODES:
+                load_lights(q.get("lights", {}), c["usages"][n]["lights"])
+                if q.get("profile") in FAN_PROFILES:
+                    c["usages"][n]["profile"] = q["profile"]
+        if d.get("usage") in MODES:
+            c["usage"] = d["usage"]
+        if d.get("previous") in MODES:
+            c["previous"] = d["previous"]
+        c["auto_battery"] = d.get("auto_battery") is not False
+        c["win_lock"] = d.get("win_lock") is True
+        if isinstance(d.get("breath"), (int, float)) and 0.5 <= d["breath"] <= 60:
+            c["breath"] = d["breath"]
+        if fans.get("profile") in FAN_PROFILES:
+            c["fans"]["profile"] = fans["profile"]
+        curve_in = fans.get("curve")
+        if isinstance(curve_in, list) and len(curve_in) == 8 and all(isinstance(x, (int, float)) for x in curve_in):
+            c["fans"]["curve"] = [min(100, max(30, int(x))) for x in curve_in]
+        cal = d.get("calibration", {})
+        for k in CALIBRATION:
+            if isinstance(cal.get(k), list) and len(cal[k]) == 2 and all(isinstance(x, (int, float)) for x in cal[k]):
+                c["calibration"][k] = [min(1.0, max(0.0, x)) for x in cal[k]]
+        for n, q in d.get("profiles", {}).items():
+            if all(color_ok(q.get(k)) for k in KEYS[:4]) and q.get("mode") in EFFECTS and q.get("logo_mode") in LOGO_EFFECTS:
+                c["profiles"][n] = {k: q[k] for k in KEYS}
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
+    return c
+
+
+def color_profiles(c):
+    d = {n: dict(zip(KEYS, (*v, v[4]))) for n, v in COLORS.items()}
+    d.update(c["profiles"])
+    return d
+
+
+def use_colors(light, q):
+    light.update(q)
+    for k in ("brightness", "logo_brightness"):
+        light[k] = light[k] or 2
+
+
+def use_mode(c, n):
+    """Switch mode; each one remembers its last lights and fan profile."""
+    c["usages"][c["usage"]] = {"profile": c["fans"]["profile"], "lights": dict(c["lights"])}
+    c["usage"] = n
+    c["fans"]["profile"] = c["usages"][n]["profile"]
+    c["lights"].update(c["usages"][n]["lights"])
+
+
+def on_ac():
+    for f in glob.glob(os.path.join(POWER_SUPPLY, "*/online")):
+        try:
+            with open(os.path.join(os.path.dirname(f), "type")) as t, open(f) as o:
+                if t.read().strip() == "Mains":
+                    return o.read().strip() == "1"
+        except OSError:
+            pass
+    return True
+
+
+def check_charger(c, plugged):
+    """Power saver on battery and back on AC; tells whether anything changed."""
+    if not plugged and c["auto_battery"] and not c["previous"]:
+        c["previous"] = c["usage"]
+        if c["usage"] != "saver":
+            use_mode(c, "saver")
+    elif plugged and c["previous"]:
+        if c["usage"] == "saver" and c["auto_battery"]:
+            use_mode(c, c["previous"])
+        c["previous"] = None
+    else:
+        return False
+    return True
+
+
+GPU = ["nvidia-smi", "--query-gpu=utilization.gpu,clocks.gr,memory.used,memory.total,power.draw", "--format=csv,noheader,nounits"]
+
+
+def gpu_texts(output):
+    """Load, clock, memory and power; a dash for whatever the card does not report."""
+    v = []
+    for x in output.strip().split("\n")[0].split(","):
+        try:
+            v.append(float(x))
+        except ValueError:
+            v.append(None)
+    if len(v) != 5:
+        return ["—"] * 4
+    u, f, m, mt, w = v
+    return [f"{u:.0f} %" if u is not None else "—", f"{f:.0f} MHz" if f is not None else "—",
+            f"{m / 1024:.1f} of {mt / 1024:.0f} GB" if None not in (m, mt) else "—", f"{w:.0f} W" if w is not None else "—"]
+
+
+def save_conf(c):
+    os.makedirs(os.path.dirname(CONF), exist_ok=True)
+    tmp_path = CONF + ".tmp"
+    with open(tmp_path, "w") as f:
+        json.dump(c, f, indent=1)
+    os.replace(tmp_path, CONF)
+
+
+def node(name):
+    r = glob.glob(os.path.join(SYS, name))
+    if not r:
+        raise FileNotFoundError("the r16ctl module is not loaded or is outdated")
+    return r[0]
+
+
+def write_node(name, text):
+    with open(node(name), "w") as f:
+        f.write(text)
+
+
+def sensors():
+    d = os.path.dirname(node("hwmon/hwmon*/temp1_input"))
+    def read_value(n):
+        with open(os.path.join(d, n)) as f:
+            return int(f.read())
+    return [read_value(f"temp{i}_input") // 1000 for i in (1, 2, 3)], [read_value(f"fan{i}_input") for i in (1, 2, 3)]
+
+
+def correct(h, cal):
+    """Lower red and green according to how much blue the color has; no blue, no change."""
+    v = [int(h[i:i + 2], 16) for i in (0, 2, 4)]
+    weight = v[2] / max(v) if max(v) else 0
+    for i, k in enumerate("rg"):
+        a, b = cal[k]
+        g = a + (b - a) * max(0, v[i] - 128) / 127
+        v[i] = round(v[i] * (1 - (1 - g) * weight))
+    return "{:02x}{:02x}{:02x}".format(*v)
+
+
+def spectrum(t):
+    """Color of the effect at time t, with constant total light."""
+    i, f = divmod(3 * t / LAP % 3, 1)
+    c = [0.0] * 3
+    c[int(i) % 3], c[(int(i) + 1) % 3] = math.cos(f * math.pi / 2) ** 2, math.sin(f * math.pi / 2) ** 2
+    return tuple(c)
+
+
+def animated(light, prefix=""):
+    return light[prefix + "mode"] == "spectrum" and light[prefix + "brightness"] > 0
+
+
+def vivid(c):
+    """Raise brightness and saturation: pastel tones look white on the LEDs."""
+    h, sat, _v = colorsys.rgb_to_hsv(*c)
+    return "".join(f"{round(255 * x):02x}" for x in colorsys.hsv_to_rgb(h, sat ** 0.5 if sat > 0.08 else 0, 1))
+
+
+def theme_color():
+    """Accent color of the active COSMIC theme; None if it cannot be read."""
+    try:
+        with open(os.path.join(COSMIC, "com.system76.CosmicTheme.Mode/v1/is_dark")) as f:
+            theme = "Dark" if f.read().strip() == "true" else "Light"
+        file_paths = glob.glob(os.path.join(COSMIC, f"com.system76.CosmicTheme.{theme}/v*/accent"))
+        with open(max(file_paths, key=lambda x: int(x.split("/")[-2][1:]))) as f:
+            h = re.search(r'base:\s*"#([0-9a-fA-F]{6})', f.read())[1]
+        return vivid([int(h[i:i + 2], 16) / 255 for i in (0, 2, 4)])
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def dominant(pixels):
+    """Heaviest vivid hue among the pixels; white if the image is gray."""
+    weights, sums = [0.0] * 24, [[0.0] * 3 for _ in range(24)]
+    for p in pixels:
+        c = [x / 255 for x in p]
+        h, sat, v = colorsys.rgb_to_hsv(*c)
+        i, w = int(h * 24) % 24, sat * v
+        weights[i] += w
+        for k in range(3):
+            sums[i][k] += w * c[k]
+    i = max(range(24), key=lambda i: weights[i - 1] + 2 * weights[i] + weights[(i + 1) % 24])
+    if sum(weights) < 0.03 * len(pixels) or not weights[i]:
+        return "ffffff"
+    return vivid([x / weights[i] for x in sums[i]])
+
+
+wallpaper_cache = [None, None]
+
+
+def wallpaper_colors():
+    """Color of each zone from the wallpaper third above it; None if it cannot be read."""
+    try:
+        with open(WALLPAPERS) as f:
+            d = dict(re.findall(r'\("([^"]+)",\s*Path\("([^"]+)"\)\)', f.read()))
+        file_path = next((v for k, v in d.items() if k.startswith("eDP")), None)
+        if not file_path:
+            return None
+        cache_key = file_path, os.stat(file_path).st_mtime_ns
+        if cache_key != wallpaper_cache[0]:
+            wallpaper_cache[:] = cache_key, None
+            from PIL import Image
+            with Image.open(file_path) as im:
+                im.draft("RGB", (480, 270))
+                im = im.convert("RGB").resize((96, 54))
+            thirds = {z: dominant(list(im.crop((32 * i, 0, 32 * i + 32, 54)).getdata())) for i, z in enumerate(ZONES)}
+            wallpaper_cache[1] = {**thirds, "logo": dominant(list(im.getdata()))}
+        return wallpaper_cache[1]
+    except (OSError, ValueError, ImportError):
+        return None
+
+
+def resolve(light):
+    """Turn the theme and wallpaper effects into static colors; leave the rest alone."""
+    r = dict(light)
+    for prefix, zones in (("", ZONES), ("logo_", ("logo",))):
+        mode = light[prefix + "mode"]
+        if mode not in ("theme", "wallpaper"):
+            continue
+        t = theme_color()
+        c = (wallpaper_colors() if mode == "wallpaper" else None) or (dict.fromkeys(zones, t) if t else {})
+        r[prefix + "mode"] = "static"
+        r.update({z: c[z] for z in zones if z in c})
+    return r
+
+
+last_color = [None]
+
+
+def animate_lights(light, cal, breath, seconds):
+    """Wait that long and change the spectrum color when it is due.
+
+    Every command restarts the breath, so it is sent after a whole number of breaths
+    to keep the brightness from jumping.
+    """
+    until = time.monotonic() + seconds
+    zones = [(LOGO, "logo_brightness")] if animated(light, "logo_") else []
+    if animated(light):
+        zones += [(n, "brightness") for n in ZONES.values()]
+    if zones:
+        first_time = last_color[0] is None
+        due = 0 if first_time else last_color[0] + (math.ceil(STEP / breath) * breath if breath else STEP)
+        if due < until:
+            time.sleep(max(0, due - time.monotonic()))
+            color = "{:02x}{:02x}{:02x}".format(*(round(255 * v) for v in spectrum(time.time())))
+            # write twice at the start in case the firmware drops a command
+            for _ in range(2 if first_time else 1):
+                last_color[0] = time.monotonic()
+                for n, b in zones:
+                    c = correct(color, cal) if n == ZONES["right"] else color
+                    write_node("led", f"{n} {EFFECTS['breathe']} {light[b]} {c}")
+                    time.sleep(0.15)
+    time.sleep(max(0, until - time.monotonic()))
+
+
+def fit_period(t):
+    """Line through the marked instants: slope and largest deviation; reaction delay cancels out."""
+    n = len(t)
+    mi, mt = (n - 1) / 2, sum(t) / n
+    p = sum((i - mi) * (x - mt) for i, x in enumerate(t)) / sum((i - mi) ** 2 for i in range(n))
+    return p, max(abs(x - mt - p * (i - mi)) for i, x in enumerate(t))
+
+
+def measure_breath():
+    """Measure by eye how long one firmware breath lasts."""
+    subprocess.run(["systemctl", "--user", "stop", "r16ctl"])
+    try:
+        for n in ZONES.values():
+            write_node("led", f"{n} 3 2 00ffff")
+            time.sleep(0.15)
+        print("Watch the keyboard. Press Enter every time it reaches its darkest point, 15 times in a row.")
+        t = []
+        while len(t) < 15:
+            input(f"  {len(t) + 1}: ")
+            t.append(time.monotonic())
+        p, deviation = fit_period(t)
+        if p < 0.5 or deviation > 0.35 * p:
+            sys.exit(f"Uneven marks (every {p:.2f} s, deviation {deviation:.2f} s); nothing was saved. Try again.")
+        c = load_conf()
+        c["breath"] = round(p, 3)
+        save_conf(c)
+        print(f"Saved: one breath lasts {p:.2f} s")
+    except (KeyboardInterrupt, EOFError):
+        print("\nCancelled")
+    finally:
+        subprocess.run(["systemctl", "--user", "start", "r16ctl"])
+
+
+def apply_lights(light, before=None, cal=CALIBRATION):
+    """The firmware drops back-to-back commands: pause between zones and write the keyboard twice."""
+    if not animated(light, "logo_") and (before is None or any(light[k] != before[k] for k in ("logo", "logo_mode", "logo_brightness"))):
+        for _ in range(2):
+            write_node("led", f"{LOGO} {EFFECTS[light['logo_mode']]} {light['logo_brightness']} {light['logo']}")
+            time.sleep(0.3)
+    if animated(light):
+        return
+    for _ in range(2):
+        for z, n in ZONES.items():
+            color = correct(light[z], cal) if z == "right" else light[z]
+            write_node("led", f"{n} {EFFECTS[light['mode']]} {light['brightness']} {color}")
+            time.sleep(0.15)
+
+
+def calibrate():
+    """Match the right zone to the others by eye."""
+    import termios, tty
+    conf = load_conf()
+    if "spectrum" in (conf["lights"]["mode"], conf["lights"]["logo_mode"]):
+        sys.exit("turn the spectrum effect off first: r16 light --mode static")
+    steps = (("sky blue", "0080ff", "g", 0), ("cyan", "00ffff", "g", 1), ("violet", "8000ff", "r", 0), ("magenta", "ff00ff", "r", 1))
+    fd = sys.stdin.fileno()
+    previous = termios.tcgetattr(fd)
+    print("Match the numeric keypad to the rest of the keyboard.")
+    print("Arrows: left/right fine, down/up coarse. Enter accepts, q cancels.")
+    try:
+        tty.setcbreak(fd)
+        for n, (name, reference, channel, point) in enumerate(steps, 1):
+            i = "rg".index(channel)
+            top = int(reference[2 * i:2 * i + 2], 16)
+            v = round(top * conf["calibration"][channel][point])
+            for _ in range(2):
+                for z in (5, 4):
+                    write_node("led", f"{z} 1 2 {reference}")
+                    time.sleep(0.15)
+            while True:
+                c = reference[:2 * i] + f"{v:02x}" + reference[2 * i + 2:]
+                write_node("led", f"3 1 2 {c}")
+                print(f"\r{n}/4 {name}: {100 * v // top:3d} % ", end="", flush=True)
+                t = os.read(fd, 8)
+                if t in (b"\n", b"\r"):
+                    break
+                if t in (b"q", b"\x1b"):
+                    print("\nCancelled")
+                    return
+                v += {b"\x1b[D": -3, b"\x1b[C": 3, b"\x1b[B": -15, b"\x1b[A": 15}.get(t, 0)
+                v = min(top, max(0, v))
+            conf["calibration"][channel][point] = round(v / top, 3)
+            print()
+        fresh = load_conf()
+        fresh["calibration"] = conf["calibration"]
+        save_conf(fresh)
+        print("Saved:", conf["calibration"])
+    except KeyboardInterrupt:
+        print("\nCancelled")
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, previous)
+        final = load_conf()
+        apply_lights(resolve(final["lights"]), None, final["calibration"])
+
+
+def interpolate(curve, t):
+    if t <= TEMPS[0]:
+        return curve[0]
+    for i in range(7):
+        if t <= TEMPS[i + 1]:
+            return round(curve[i] + (curve[i + 1] - curve[i]) * (t - TEMPS[i]) / 10)
+    return curve[-1]
+
+
+def set_power(p):
+    """Switch the power profile and restore the backlight: system76-power dims the screen to 10%."""
+    before = []
+    for d in glob.glob("/sys/class/backlight/*"):
+        try:
+            with open(os.path.join(d, "brightness")) as f:
+                before.append((os.path.basename(d), f.read().strip()))
+        except OSError:
+            pass
+    try:
+        if shutil.which(POWER_TOOL):
+            command = [POWER_TOOL, "profile", p]
+        else:
+            command = ["powerprofilesctl", "set", "power-saver" if p == "battery" else p]
+        subprocess.run(command, check=True, timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for n, v in before:
+            subprocess.run(["busctl", "call", "org.freedesktop.login1", "/org/freedesktop/login1/session/auto",
+                            "org.freedesktop.login1.Session", "SetBrightness", "ssu", "backlight", n, v],
+                           check=True, timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as e:
+        print("power:", e, file=sys.stderr, flush=True)
+
+
+def try_write(name, val):
+    """Write to the module without stopping the daemon if that feature fails."""
+    try:
+        write_node(name, str(val))
+    except OSError as e:
+        print(f"{name}: {e}", file=sys.stderr, flush=True)
+
+
+def events(file_path):
+    """Yield the payload of every Fn key the firmware reports on that channel."""
+    seen = None
+    while True:
+        try:
+            with open(file_path) as f:
+                p = select.poll()
+                p.register(f, select.POLLPRI | select.POLLERR)
+                while True:
+                    f.seek(0)
+                    lines = [x.split() for x in f.read().splitlines()]
+                    newest = int(lines[-1][0]) if lines else 0
+                    if seen is None or newest < seen:
+                        seen = newest
+                    for n, d in lines:
+                        if int(n) > seen:
+                            yield bytes.fromhex(d)
+                    seen = newest
+                    p.poll()
+        except (OSError, ValueError):
+            time.sleep(5)
+
+
+def channels():
+    """Event files: HotkeyOSD and Control Center."""
+    return {("cc" if "74286D6E" in x else "osd"): x for x in glob.glob(EVENTS)}
+
+
+def notify(text, icon="input-keyboard"):
+    try:
+        subprocess.run(["notify-send", "-a", "Control R16", "-i", icon, "-t", "1500", "-e",
+                        "-h", "string:x-canonical-private-synchronous:r16", text], timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def switch_mode(n=None):
+    """Go to the given mode, or to the next one."""
+    c, l = load_conf(), list(MODES)
+    use_mode(c, n or l[(l.index(c["usage"]) + 1) % len(l)])
+    save_conf(c)
+    notify("Mode: " + MODES[c["usage"]][0], "power-profile-performance")
+
+
+def microphone():
+    source = "@DEFAULT_AUDIO_SOURCE@"
+    subprocess.run(["wpctl", "set-mute", source, "toggle"], timeout=5)
+    muted = "MUTED" in subprocess.run(["wpctl", "get-volume", source], capture_output=True, text=True, timeout=5).stdout
+    notify("Microphone off" if muted else "Microphone on",
+           "microphone-sensitivity-muted" if muted else "microphone-sensitivity-high")
+
+
+def airplane():
+    """Turn every wireless radio off or on."""
+    subprocess.run(["logger", "-t", "r16", "airplane mode key or command"], timeout=5)
+    states = []
+    for f in glob.glob("/sys/class/rfkill/*/soft"):
+        with open(f) as g:
+            states.append(g.read().strip() == "1")
+    if not states:
+        return notify("No wireless devices found", "network-wireless")
+    turn_on = all(states)
+    subprocess.run([RFKILL, "unblock" if turn_on else "block", "all"], check=True, timeout=5)
+    notify("Airplane mode off" if turn_on else "Airplane mode on",
+           "network-wireless" if turn_on else "airplane-mode")
+
+
+def camera():
+    """Connect or disconnect the built-in camera; the install.sh udev rule grants access."""
+    for d in glob.glob(CAMERA):
+        try:
+            with open(os.path.join(d, "idVendor")) as v, open(os.path.join(d, "idProduct")) as p:
+                if (v.read().strip(), p.read().strip()) != ("0408", "209d"):
+                    continue
+            with open(os.path.join(d, "authorized")) as f:
+                active = f.read().strip() == "1"
+            with open(os.path.join(d, "authorized"), "w") as f:
+                f.write("0" if active else "1")
+        except FileNotFoundError:
+            continue
+        notify("Camera off" if active else "Camera on", "camera-web")
+        return
+    notify("Camera not found", "camera-web")
+
+
+mode_written = [-10]  # the firmware may echo our own command as a key
+
+
+def handle_osd(d):
+    """The first byte is the key and its value sits at a fixed offset."""
+    if d[0] == 0x30:
+        notify("Fans at full speed" if d[0x1e] else "Fans back to normal", "weather-windy")
+    elif d[0] == 0x0d:
+        if shutil.which("cosmic-osd"):
+            subprocess.run(["cosmic-osd", "touchpad"], timeout=5)
+        else:
+            notify("Touchpad lock only works on COSMIC", "input-touchpad")
+    elif d[0] == 0x33:
+        notify("Fn locked" if d[0x1b] else "Fn unlocked")
+    elif d[0] == 0x34:
+        microphone()
+    elif d[0] == 0x35 and time.monotonic() - mode_written[0] > 3:
+        switch_mode({0: "high", 1: "gaming", 2: "balanced"}.get(d[0x1c]))
+    elif d[0] == 0x39:
+        camera()
+    elif d[0] == 0xf0:  # the module's own code
+        airplane()
+
+
+last_brightness = [None]
+
+
+def handle_cc(d):
+    """Control Center channel: each offset is a feature and has to be acknowledged.
+
+    Brightness comes in every event and does not reflect our own commands: only changes count.
+    """
+    if d[0] < 3:
+        if last_brightness[0] not in (None, d[0]):
+            c = load_conf()
+            c["lights"]["brightness"] = d[0]
+            save_conf(c)
+        last_brightness[0] = d[0]
+    if d[7]:
+        try_write("event_clear", 2)
+        switch_mode()
+    if d[8]:
+        try_write("event_clear", 3)
+        subprocess.run(["systemd-run", "--user", "--quiet", "--collect", os.path.realpath(__file__)], timeout=5)
+
+
+def listen(channel, file_path):
+    for d in events(file_path):
+        print("key", channel, d.hex(), flush=True)
+        try:
+            (handle_cc if channel == "cc" else handle_osd)(d)
+        except (OSError, subprocess.SubprocessError) as e:
+            print("key:", e, file=sys.stderr, flush=True)
+
+
+def listen_all():
+    # a stale unacknowledged press would come back with the next key
+    try_write("event_clear", 2)
+    try_write("event_clear", 3)
+    started = set()
+    while True:
+        for channel, file_path in channels().items():
+            if channel not in started:
+                started.add(channel)
+                threading.Thread(target=listen, args=(channel, file_path), daemon=True).start()
+        time.sleep(10)
+
+
+def keys():
+    """Show what each Fn key sends; with sudo it also reads the ones that arrive as keyboard keys."""
+    if not glob.glob(EVENTS):
+        sys.exit("the module is missing or outdated: run sudo ./install.sh")
+
+    def firmware_events(channel, file_path):
+        for d in events(file_path):
+            print("  firmware", channel, " ".join(f"{i:02x}:{b:02x}" for i, b in enumerate(d) if b) or "(empty)", flush=True)
+
+    def acpi_events():
+        try:
+            q = subprocess.Popen(["acpi_listen"], stdout=subprocess.PIPE, text=True)
+            for x in q.stdout:
+                print("  acpi", x.strip(), flush=True)
+        except OSError:
+            pass
+
+    def firmware_state():
+        """State changes that do not arrive as keys; skips temperatures and rpm."""
+        previous = {}
+        while True:
+            try:
+                with open(node("firmware_dump")) as f:
+                    for x in f:
+                        cmd, *v = x.split()
+                        v = v[6:] if cmd == "0200:" else [] if cmd == "0207:" else v[2:]
+                        if previous.get(cmd, v) != v:
+                            print("  state", cmd, " ".join(previous[cmd]), "->", " ".join(v), flush=True)
+                        previous[cmd] = v
+            except OSError:
+                return
+            time.sleep(1)
+
+    p, opened = select.poll(), {}
+    for n in glob.glob("/sys/class/input/event*/device/name"):
+        with open(n) as f:
+            name = f.read().strip()
+        if "Wireless Receiver" in name or "HDA" in name or "SYN" in name:
+            continue
+        try:
+            fd = os.open("/dev/input/" + n.split("/")[4], os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            continue
+        opened[fd] = name
+        p.register(fd, select.POLLIN)
+    if not opened:
+        print("Without sudo only firmware keys are visible.")
+    print("Press each Fn key once, slowly and in order. Ctrl+C to finish.")
+    for x in channels().items():
+        threading.Thread(target=firmware_events, args=x, daemon=True).start()
+    for f in (acpi_events, firmware_state):
+        threading.Thread(target=f, daemon=True).start()
+    size = struct.calcsize("llHHi")
+    try:
+        while True:
+            for fd, _ in p.poll(1000):
+                data = os.read(fd, size * 64)
+                for i in range(0, len(data) - size + 1, size):
+                    _s, _u, kind, code, val = struct.unpack_from("llHHi", data, i)
+                    if kind == 4 and code == 4:
+                        print(f"  {opened[fd]}: scancode {val:x}", flush=True)
+                    elif kind == 1 and val == 1:
+                        print(f"  {opened[fd]}: key {code}", flush=True)
+    except KeyboardInterrupt:
+        print()
+
+
+def daemon_loop():
+    def on_signal(*_):
+        raise SystemExit
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+    suspended_time = lambda: time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
+    signature, lights, smooth, slept, manual, last_error = 0, None, None, suspended_time(), False, None
+    conf, calibration, usage, win = load_conf(), None, None, False
+    threading.Thread(target=listen_all, daemon=True).start()
+    try:
+        while True:
+            try:
+                try:
+                    fresh = os.stat(CONF).st_mtime_ns
+                except OSError:
+                    fresh = None
+                if fresh != signature:
+                    signature, conf = fresh, load_conf()
+                if check_charger(conf, on_ac()):
+                    save_conf(conf)
+                    signature = os.stat(CONF).st_mtime_ns
+                if conf["usage"] != usage:
+                    usage = conf["usage"]
+                    set_power(MODES[usage][1])
+                    mode_written[0] = time.monotonic()
+                    try_write("power_mode", MODES[usage][2])
+                if conf["win_lock"] != win:
+                    win = conf["win_lock"]
+                    try_write("winlock", int(win))
+                if suspended_time() - slept > 1:
+                    slept, lights, smooth, usage, win = suspended_time(), None, None, None, False
+                resolved = resolve(conf["lights"])
+                if resolved != lights or conf["calibration"] != calibration:
+                    changed = [k for k in resolved if lights is None or resolved[k] != lights[k]]
+                    print("lights", " ".join(f"{k}={resolved[k]}" for k in changed), flush=True)
+                    last_color[0] = None
+                    apply_lights(resolved, lights, conf["calibration"])
+                    lights, calibration = resolved, conf["calibration"]
+                v = conf["fans"]
+                if v["profile"] == "auto":
+                    if manual:
+                        write_node("fan", "auto")
+                        manual, smooth = False, None
+                else:
+                    curve = FAN_PROFILES[v["profile"]] or v["curve"]
+                    t, _ = sensors()
+                    t[2] = max(t)
+                    # ramp up fast, down slowly
+                    smooth = [a + (b - a) * (0.5 if b > a else 0.15) for a, b in zip(smooth, t)] if smooth else t
+                    p = [interpolate(curve, x) for x in smooth]
+                    if t[0] >= 90 or t[1] >= 83:
+                        p = [100] * 3
+                    manual = True
+                    write_node("fan", "{} {} {}".format(*p))
+                last_error = None
+                animate_lights(conf["lights"], conf["calibration"], conf["breath"], 2)
+            except OSError as e:
+                if str(e) != last_error:
+                    last_error = str(e)
+                    print(last_error, file=sys.stderr, flush=True)
+                lights = None
+                time.sleep(2)
+    finally:
+        if manual:
+            try:
+                write_node("fan", "auto")
+            except OSError:
+                pass
+
+
+LAYOUTS = {"laptop": "Laptop only", "mirror": "Mirror", "extend": "Extend", "external": "External only"}
+
+
+def displays():
+    """Name of each connected display and its logical width."""
+    t = subprocess.run([RANDR, "list", "--kdl"], capture_output=True, text=True, timeout=5, check=True).stdout
+    d = {}
+    for b in re.split(r'^(?=output ")', t, flags=re.M)[1:]:
+        width = re.search(r"mode (\d+) \d+ \d+[^\n]*current=#true", b) or re.search(r"mode (\d+)", b)
+        scale_match = re.search(r"^\s*scale ([\d.]+)", b, re.M)
+        d[re.match(r'output "([^"]+)"', b)[1]] = round(int(width[1]) / float(scale_match[1] if scale_match else 1)) if width else 0
+    laptop = next((n for n in d if n.startswith("eDP")), None)
+    return laptop, [n for n in d if n != laptop], d
+
+
+def no_randr():
+    if shutil.which(RANDR):
+        return False
+    notify("Display switching only works on COSMIC", "video-display")
+    return True
+
+
+def project(choice):
+    if no_randr():
+        return
+    laptop, external, widths = displays()
+    if not laptop or not external:
+        return notify("Connect another display first", "video-display")
+
+    def randr(*a):
+        subprocess.run([RANDR, *map(str, a)], check=True, timeout=10, stdout=subprocess.DEVNULL)
+
+    # enable what stays on first, so there is never a moment with no display
+    for n in external if choice == "external" else [laptop] if choice == "laptop" else [laptop, *external]:
+        randr("enable", n)
+    if choice == "mirror":
+        for n in external:
+            randr("mirror", n, laptop)
+    elif choice == "extend":
+        x = widths[laptop]
+        randr("position", laptop, 0, 0)
+        for n in external:
+            randr("position", n, x, 0)
+            x += widths[n]
+    for n in [laptop] if choice == "external" else external if choice == "laptop" else []:
+        randr("disable", n)
+    notify(LAYOUTS[choice], "video-display")
+
+
+def pick_layout():
+    """Small window to pick a display layout; only notifies when there is no other display."""
+    if no_randr():
+        return
+    if not displays()[1]:
+        return notify("Connect another display first", "video-display")
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, Gdk, Gtk
+    chosen = []
+
+    def on_activate(app):
+        if app.get_active_window():
+            return app.get_active_window().present()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_top=18, margin_bottom=18, margin_start=18, margin_end=18)
+        w = Adw.ApplicationWindow(application=app, title="Project", default_width=300, resizable=False, content=box)
+
+        def choose(_b, k):
+            chosen.append(k)
+            w.close()
+
+        for k, n in LAYOUTS.items():
+            b = Gtk.Button(label=n, css_classes=["pill"])
+            b.connect("clicked", choose, k)
+            box.append(b)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", lambda _c, k, *_: k == Gdk.KEY_Escape and (w.close() or True))
+        w.add_controller(keys)
+        w.present()
+
+    app = Adw.Application(application_id="com.juliordz.ControlR16.Project")
+    app.connect("activate", on_activate)
+    app.run([])
+    if chosen:
+        project(chosen[0])
+
+
+def shortcuts():
+    """Add the missing display and calculator shortcuts to COSMIC."""
+    file_path = os.path.join(COSMIC, "com.system76.CosmicSettings.Shortcuts/v1/custom")
+    if not shutil.which("cosmic-comp"):
+        return print("COSMIC not found: bind Super+P to \"r16 project\" in your desktop shortcuts")
+    me = shutil.which("r16") or os.path.realpath(__file__)
+    additions = [("[Super]", "p", f"{me} project"), ("[]", "XF86Display", f"{me} project")]
+    calc = next((x for x in ("gnome-calculator", "kcalc", "qalculate-gtk", "galculator") if shutil.which(x)), None)
+    if not calc and shutil.which("flatpak"):
+        if subprocess.run(["flatpak", "info", "org.gnome.Calculator"], capture_output=True, timeout=20).returncode == 0:
+            calc = "flatpak run org.gnome.Calculator"
+    if calc:
+        additions.append(("[]", "XF86Calculator", calc))
+    try:
+        with open(file_path) as f:
+            s = f.read().rstrip()
+    except FileNotFoundError:
+        s = "{\n}"
+    if not s.endswith("}"):
+        sys.exit("could not parse the COSMIC shortcuts file; left untouched")
+    body = s[:-1].rstrip()
+    missing = [x for x in additions
+              if not re.search(r"modifiers:\s*" + re.escape(x[0]) + r',\s*key:\s*"' + x[1] + '"', body)]
+    if not missing:
+        return print("Shortcuts already present")
+    if body[-1] not in "{,":
+        body += ","
+    for m, k, o in missing:
+        body += f'\n    (modifiers: {m}, key: "{k}"): Spawn("{o}"),'
+    os.makedirs(os.path.dirname(file_path), exist_ok=True)
+    if os.path.exists(file_path):
+        shutil.copy2(file_path, file_path + ".bak-r16")
+    with open(file_path + ".tmp", "w") as f:
+        f.write(body + "\n}\n")
+    os.replace(file_path + ".tmp", file_path)
+    print("Shortcuts added:", ", ".join(k for _m, k, _o in missing))
+
+
+def window():
+    import cairo
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+
+    conf = load_conf()
+    light, fans = conf["lights"], conf["fans"]
+    pending = [0]
+
+    def stamp():
+        try:
+            return os.stat(CONF).st_mtime_ns
+        except OSError:
+            return None
+
+    loaded_stamp = [stamp()]
+    selection = ["all"]
+    effective = [resolve(light)]
+    has_theme = theme_color() is not None  # theme and wallpaper are read from COSMIC
+    LABELS = {"all": "All", "left": "Left", "center": "Center", "right": "Right", "logo": "Logo"}
+    SWATCHES = ["ff0000", "ff6000", "ffb000", "ffff00", "80ff00", "00ff00", "00ffa0", "00ffff",
+                "0080ff", "0000ff", "8000ff", "ff00ff", "ff0080", "ffffff"]
+    CSS = """
+    .canvas { background: #15151a; border-radius: 18px; }
+    .swatch { min-width: 26px; min-height: 26px; padding: 0; border-radius: 99px; }
+    .profile { padding: 8px; border-radius: 14px; }
+    .big { font-size: 1.5em; font-weight: 700; }
+    .hex { font-family: monospace; }
+    """ + "".join(f".c{m} {{ background: #{m}; }}" for m in SWATCHES)
+
+    def rgb(h):
+        return tuple(int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
+
+    def to_hex(c):
+        return "".join(f"{round(x * 255):02x}" for x in c)
+
+    def targets():
+        return [*ZONES, "logo"] if selection[0] == "all" else [selection[0]]
+
+    def save_later():
+        def flush():
+            pending[0] = 0
+            save_conf(conf)
+            loaded_stamp[0] = stamp()
+            return False
+        if not pending[0]:
+            pending[0] = GLib.timeout_add(250, flush)
+
+    def rounded(cr, x, y, w, h, r):
+        cr.new_sub_path()
+        for cx, cy, a in ((x + w - r, y + r, -90), (x + w - r, y + h - r, 0), (x + r, y + h - r, 90), (x + r, y + r, 180)):
+            cr.arc(cx, cy, r, math.radians(a), math.radians(a + 90))
+        cr.close_path()
+
+    def visible(z):
+        """Color shown in the drawing, with brightness and effect."""
+        mode, level = (light["logo_mode"], light["logo_brightness"]) if z == "logo" else (light["mode"], light["brightness"])
+        c, t = rgb(effective[0][z] if mode in ("theme", "wallpaper") else light[z]), time.monotonic()
+        if mode == "cycle":
+            c = colorsys.hsv_to_rgb((t / 6) % 1, 1, 1)
+        k = (0.0, 0.6, 1.0)[level]
+        if mode == "spectrum":
+            c = spectrum(time.time())
+        if mode in ("breathe", "spectrum"):
+            k *= 0.15 + 0.85 * (0.5 + 0.5 * math.sin(t * 2))
+        return c, k
+
+    # ---- laptop drawing
+    HEIGHT, LID, GAP = 250, (150, 74), 16
+    ROWS = [[1] * 15, [1.5] + [1] * 12 + [1.5], [1.8] + [1] * 11 + [2.2], [2.4] + [1] * 10 + [2.6], [1.3, 1, 1.2, 1.2, 5.3, 1.2, 1.2, 1.3, 1.3]]
+
+    def frame(an):
+        w = min(an - 32, 560)
+        return (an - w) / 2, LID[1] + GAP + 14, w, HEIGHT - LID[1] - GAP - 28
+
+    def draw(_a, cr, an, _al):
+        x0, y0, w, h = frame(an)
+        selected_zones = targets()
+        # lid and logo
+        tx, ty = (an - LID[0]) / 2, 14
+        rounded(cr, tx, ty, *LID, 10)
+        cr.set_source_rgb(0.13, 0.13, 0.16)
+        cr.fill_preserve()
+        cr.set_line_width(2)
+        cr.set_source_rgba(1, 1, 1, 0.85 if "logo" in selected_zones else 0.10)
+        cr.stroke()
+        c, k = visible("logo")
+        mx, my = tx + LID[0] / 2, ty + LID[1] / 2
+        glow = cairo.RadialGradient(mx, my, 0, mx, my, 34)
+        glow.add_color_stop_rgba(0, *c, 0.55 * k)
+        glow.add_color_stop_rgba(1, *c, 0)
+        cr.set_source(glow)
+        cr.arc(mx, my, 34, 0, 2 * math.pi)
+        cr.fill()
+        for i, (px, py) in enumerate(((4, -18), (-11, 3), (-1, 3), (-4, 18), (11, -3), (1, -3))):
+            (cr.line_to if i else cr.move_to)(mx + px, my + py)
+        cr.close_path()
+        cr.set_source_rgb(*(0.22 + (v - 0.22) * k for v in c))
+        cr.fill()
+        # keyboard glow
+        for i, z in enumerate(ZONES):
+            c, k = visible(z)
+            g = cairo.LinearGradient(0, y0, 0, y0 + h)
+            g.add_color_stop_rgba(0, *c, 0.35 * k)
+            g.add_color_stop_rgba(1, *c, 0.18 * k)
+            cr.save()
+            rounded(cr, x0 - 6, y0 - 6, w + 12, h + 12, 12)
+            cr.clip()
+            cr.rectangle(x0 - 6 + i * (w + 12) / 3, y0 - 6, (w + 12) / 3 + 0.5, h + 12)
+            cr.set_source(g)
+            cr.fill()
+            cr.restore()
+        # keys
+        step = h / len(ROWS)
+        for f, row in enumerate(ROWS):
+            u, x = w / sum(row), x0
+            for t in row:
+                z = list(ZONES)[min(2, int((x + t * u / 2 - x0) / (w / 3)))]
+                c, k = visible(z)
+                rounded(cr, x + 1.5, y0 + f * step + 1.5, t * u - 3, step - 3, 4)
+                cr.set_source_rgb(*(0.09 + v * 0.16 * k for v in c))
+                cr.fill_preserve()
+                cr.set_line_width(1.3)
+                cr.set_source_rgba(*(0.25 + (v - 0.25) * k for v in c), 0.95)
+                cr.stroke()
+                x += t * u
+        if selection[0] in ZONES:
+            i = list(ZONES).index(selection[0])
+            rounded(cr, x0 - 6 + i * (w + 12) / 3, y0 - 6, (w + 12) / 3, h + 12, 12)
+            cr.set_line_width(2)
+            cr.set_source_rgba(1, 1, 1, 0.85)
+            cr.stroke()
+
+    # ---- color wheel
+    SIDE = 190
+    R = SIDE / 2 - 8
+    wheel_image = []
+
+    def make_wheel():
+        n = SIDE * 2
+        s = cairo.ImageSurface(cairo.FORMAT_ARGB32, n, n)
+        cr = cairo.Context(s)
+        cr.scale(2, 2)
+        m = SIDE / 2
+        cr.set_antialias(cairo.ANTIALIAS_NONE)
+        for g in range(360):
+            c = colorsys.hsv_to_rgb(g / 360, 1, 1)
+            p = cairo.RadialGradient(m, m, 0, m, m, R)
+            p.add_color_stop_rgb(0, 1, 1, 1)
+            p.add_color_stop_rgb(1, *c)
+            cr.move_to(m, m)
+            cr.arc(m, m, R + 2, math.radians(g - 0.7), math.radians(g + 1.2))
+            cr.close_path()
+            cr.set_source(p)
+            cr.fill()
+        # smooth edge
+        cr.set_antialias(cairo.ANTIALIAS_BEST)
+        cr.set_operator(cairo.OPERATOR_DEST_IN)
+        cr.arc(m, m, R, 0, 2 * math.pi)
+        cr.set_source_rgb(0, 0, 0)
+        cr.fill()
+        return s
+
+    def draw_wheel(_a, cr, an, al):
+        if not wheel_image:
+            wheel_image.append(make_wheel())
+        cr.translate((an - SIDE) / 2, (al - SIDE) / 2)
+        cr.save()
+        cr.scale(0.5, 0.5)
+        cr.set_source_surface(wheel_image[0], 0, 0)
+        cr.paint()
+        cr.restore()
+        for z in targets():
+            c = rgb(light[z])
+            h, s, _v = colorsys.rgb_to_hsv(*c)
+            x = SIDE / 2 + s * R * math.cos(h * 2 * math.pi)
+            y = SIDE / 2 + s * R * math.sin(h * 2 * math.pi)
+            cr.arc(x, y, 8, 0, 2 * math.pi)
+            cr.set_source_rgb(*c)
+            cr.fill_preserve()
+            cr.set_line_width(4)
+            cr.set_source_rgba(0, 0, 0, 0.45)
+            cr.stroke_preserve()
+            cr.set_line_width(2.2)
+            cr.set_source_rgb(1, 1, 1)
+            cr.stroke()
+
+    def on_activate(app):
+        if app.get_active_window():
+            return app.get_active_window().present()
+        Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.PREFER_DARK)
+        provider = Gtk.CssProvider()
+        provider.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        busy = [False]
+
+        def button_group(options, fn, per_row=9):
+            container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, hexpand=True)
+            bs, first = {}, None
+            for i, (k, n) in enumerate(options):
+                if i % per_row == 0:
+                    box = Gtk.Box(css_classes=["linked"], homogeneous=True, hexpand=True)
+                    container.append(box)
+                b = Gtk.ToggleButton(label=n, group=first)
+                first = first or b
+                b.connect("toggled", lambda b, k: b.get_active() and not busy[0] and fn(k), k)
+                box.append(b)
+                bs[k] = b
+            return container, bs
+
+        # ---- lights page
+        lights = Adw.PreferencesPage(title="Lights", icon_name="input-keyboard-symbolic")
+        g = Adw.PreferencesGroup()
+        canvas = Gtk.DrawingArea(content_height=HEIGHT, css_classes=["canvas"], overflow=Gtk.Overflow.HIDDEN)
+        canvas.set_draw_func(draw)
+        g.add(canvas)
+        lights.add(g)
+
+        def select_zone(z):
+            selection[0] = z
+            refresh()
+
+        zone_box, zone_buttons = button_group(LABELS.items(), select_zone)
+        zone_box.set_margin_top(12)
+        g.add(zone_box)
+
+        def canvas_click(_g, _n, x, y):
+            x0, y0, w, h = frame(canvas.get_width())
+            if y0 - 6 <= y <= y0 + h + 6 and x0 - 6 <= x <= x0 + w + 6:
+                z = list(ZONES)[max(0, min(2, int((x - x0) / (w / 3))))]
+            elif y < y0 - 6 and abs(x - canvas.get_width() / 2) <= LID[0] / 2:
+                z = "logo"
+            else:
+                z = "all"
+            select_zone(z)
+
+        click = Gtk.GestureClick()
+        click.connect("pressed", canvas_click)
+        canvas.add_controller(click)
+
+        def set_color(h):
+            for z in targets():
+                light[z] = h
+            refresh()
+            save_later()
+
+        g = Adw.PreferencesGroup(title="Color")
+        row = Gtk.Box(spacing=18, css_classes=["card"])
+        wheel = Gtk.DrawingArea(content_width=SIDE, content_height=SIDE, margin_start=14, margin_top=12, margin_bottom=12)
+        wheel.set_draw_func(draw_wheel)
+        row.append(wheel)
+        origin = [0, 0]
+
+        def pick_color(x, y):
+            dx = x - wheel.get_width() / 2
+            dy = y - wheel.get_height() / 2
+            s = min(1, math.hypot(dx, dy) / R)
+            set_color(to_hex(colorsys.hsv_to_rgb(math.atan2(dy, dx) / (2 * math.pi) % 1, s, 1)))
+
+        def drag_begin(_g, x, y):
+            origin[:] = x, y
+            pick_color(x, y)
+
+        drag = Gtk.GestureDrag()
+        drag.connect("drag-begin", drag_begin)
+        drag.connect("drag-update", lambda _g, dx, dy: pick_color(origin[0] + dx, origin[1] + dy))
+        wheel.add_controller(drag)
+
+        lado = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, valign=Gtk.Align.CENTER, hexpand=True, margin_end=14)
+        swatch_flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, min_children_per_line=7, max_children_per_line=7,
+                              column_spacing=2, row_spacing=6, homogeneous=True)
+        for m in SWATCHES:
+            b = Gtk.Button(css_classes=["swatch", f"c{m}"], halign=Gtk.Align.CENTER, tooltip_text="#" + m)
+            b.connect("clicked", lambda _b, m: set_color(m), m)
+            swatch_flow.append(b)
+        lado.append(swatch_flow)
+        entry = Gtk.Entry(max_length=7, css_classes=["hex"], placeholder_text="#rrggbb")
+
+        def type_hex(e):
+            h = e.get_text().strip().lstrip("#")
+            if not busy[0] and color_ok(h):
+                set_color(h.lower())
+
+        entry.connect("changed", type_hex)
+        lado.append(entry)
+        row.append(lado)
+        g.add(row)
+        lights.add(g)
+
+        def set_effect(m):
+            if selection[0] != "logo":
+                light["mode"] = m
+            if selection[0] in ("all", "logo") and m in LOGO_EFFECTS:
+                light["logo_mode"] = m
+            refresh()
+            save_later()
+
+        def brightness(n):
+            if selection[0] != "logo":
+                light["brightness"] = n
+            if selection[0] in ("all", "logo"):
+                light["logo_brightness"] = n
+            refresh()
+            save_later()
+
+        g = Adw.PreferencesGroup(title="Effect")
+        box, effect_buttons = button_group(zip(EFFECTS, ("Static", "Breathing", "Cycle", "Ambilight", "Spectrum", "Theme", "Wallpaper")), set_effect, 4)
+        g.add(box)
+        lights.add(g)
+        g = Adw.PreferencesGroup(title="Brightness")
+        box, brightness_buttons = button_group(((0, "Off"), (1, "Medium"), (2, "High")), brightness)
+        g.add(box)
+        lights.add(g)
+
+        def refresh():
+            effective[0] = resolve(light)
+            busy[0] = True
+            on_logo = selection[0] == "logo"
+            zone_buttons[selection[0]].set_active(True)
+            effect_buttons[light["logo_mode" if on_logo else "mode"]].set_active(True)
+            effect_buttons["ambilight"].set_sensitive(not on_logo)
+            effect_buttons["theme"].set_sensitive(has_theme)
+            effect_buttons["wallpaper"].set_sensitive(has_theme)
+            brightness_buttons[light["logo_brightness" if on_logo else "brightness"]].set_active(True)
+            cs = {light[z].lower() for z in targets()}
+            text = "#" + cs.pop() if len(cs) == 1 else ""
+            if entry.get_text().lower().lstrip("#") != text[1:]:
+                entry.set_text(text)
+            entry.set_placeholder_text("#rrggbb" if text else "several colors")
+            busy[0] = False
+            canvas.queue_draw()
+            wheel.queue_draw()
+
+        # ---- color profiles
+        g = Adw.PreferencesGroup(title="Profiles")
+        flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True, min_children_per_line=3,
+                            max_children_per_line=5, column_spacing=6, row_spacing=6)
+        g.add(flow)
+        new_row = Adw.EntryRow(title="Save current colors as…", show_apply_button=True)
+        profile_list = Gtk.ListBox(css_classes=["boxed-list"], selection_mode=Gtk.SelectionMode.NONE, margin_top=12)
+        profile_list.append(new_row)
+        g.add(profile_list)
+        lights.add(g)
+
+        def paint_strip(_a, cr, an, al, q):
+            rounded(cr, 0, 0, an, al, al / 2)
+            d = cairo.LinearGradient(0, 0, an, 0)
+            for p, z in zip((0.15, 0.5, 0.85), ZONES):
+                d.add_color_stop_rgb(p, *rgb(q[z]))
+            cr.set_source(d)
+            cr.fill()
+
+        def apply_profile(_b, q):
+            use_colors(light, q)
+            refresh()
+            save_later()
+
+        def delete_profile(_b, n):
+            conf["profiles"].pop(n, None)
+            fill_profiles()
+            save_later()
+
+        def fill_profiles():
+            flow.remove_all()
+            for n, q in color_profiles(conf).items():
+                strip_area = Gtk.DrawingArea(content_height=18, hexpand=True)
+                strip_area.set_draw_func(paint_strip, q)
+                box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+                box.append(strip_area)
+                box.append(Gtk.Label(label=n, ellipsize=3, max_width_chars=10, css_classes=["caption-heading"]))
+                b = Gtk.Button(child=box, tooltip_text=n, css_classes=["profile"])
+                b.connect("clicked", apply_profile, q)
+                if n in conf["profiles"]:
+                    layer = Gtk.Overlay(child=b)
+                    x = Gtk.Button(icon_name="window-close-symbolic", tooltip_text="Delete", halign=Gtk.Align.END,
+                                   valign=Gtk.Align.START, css_classes=["circular", "osd"])
+                    x.connect("clicked", delete_profile, n)
+                    layer.add_overlay(x)
+                    b = layer
+                flow.append(b)
+
+        def add_profile(e):
+            n = e.get_text().strip()[:20]
+            if n:
+                conf["profiles"][n] = {k: light[k] for k in KEYS}
+                e.set_text("")
+                fill_profiles()
+                save_later()
+
+        new_row.connect("apply", add_profile)
+        fill_profiles()
+
+        # ---- fans page
+        fan_page = Adw.PreferencesPage(title="Fans", icon_name="weather-windy-symbolic")
+        g = Adw.PreferencesGroup()
+        cards = Gtk.Box(spacing=10, homogeneous=True)
+        rows = []
+        for n in ("CPU", "GPU", "System"):
+            t = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, css_classes=["card"])
+            name_label = Gtk.Label(label=n, css_classes=["dim-label"], margin_top=14)
+            degrees = Gtk.Label(label="—", css_classes=["big", "numeric"])
+            rpm = Gtk.Label(css_classes=["dim-label", "numeric"], margin_bottom=14)
+            for x in (name_label, degrees, rpm):
+                t.append(x)
+            cards.append(t)
+            rows.append((degrees, rpm))
+        g.add(cards)
+        fan_page.add(g)
+
+        g = Adw.PreferencesGroup(title="Profile")
+        curve_box = Gtk.Box(homogeneous=True, height_request=220, margin_top=18)
+        scales = []
+
+        def curve_moved(s, i):
+            if not busy[0]:
+                fans["curve"][i] = int(s.get_value())
+                save_later()
+
+        for i, t in enumerate(TEMPS):
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            s = Gtk.Scale.new_with_range(Gtk.Orientation.VERTICAL, 30, 100, 5)
+            s.set_inverted(True)
+            s.set_draw_value(True)
+            s.set_vexpand(True)
+            s.connect("value-changed", curve_moved, i)
+            col.append(s)
+            col.append(Gtk.Label(label=f"{t}°", css_classes=["dim-label"]))
+            curve_box.append(col)
+            scales.append(s)
+
+        def show_curve():
+            p = fans["profile"]
+            busy[0] = True
+            for s, x in zip(scales, FAN_PROFILES[p] or fans["curve"]):
+                s.set_value(x)
+            busy[0] = False
+            curve_box.set_visible(p != "auto")
+            curve_box.set_sensitive(p == "custom")
+
+        fan_labels = ["Automatic", "Quiet", "Balanced", "Strong", "Maximum", "Custom"]
+        combo = Adw.ComboRow(title="Fans", model=Gtk.StringList.new(fan_labels))
+        combo.set_selected(list(FAN_PROFILES).index(fans["profile"]))
+
+        def profile(r, _p):
+            if busy[0]:
+                return
+            fans["profile"] = list(FAN_PROFILES)[r.get_selected()]
+            show_curve()
+            save_later()
+
+        combo.connect("notify::selected", profile)
+        g.add(combo)
+        g.add(curve_box)
+        show_curve()
+        fan_page.add(g)
+
+        # ---- modes page
+        mode_page = Adw.PreferencesPage(title="Modes", icon_name="power-profile-performance-symbolic")
+        g = Adw.PreferencesGroup(title="Usage mode", description="Each mode remembers its lights and fans")
+
+        def pick_mode(n):
+            use_mode(conf, n)
+            sync_widgets()
+            save_later()
+
+        box, mode_buttons = button_group(((k, v[0]) for k, v in MODES.items()), pick_mode)
+        g.add(box)
+        mode_page.add(g)
+        g = Adw.PreferencesGroup()
+        auto = Adw.SwitchRow(title="Power saver when unplugged")
+
+        def toggle_auto(f, _p):
+            if not busy[0]:
+                conf["auto_battery"] = f.get_active()
+                save_later()
+
+        auto.connect("notify::active", toggle_auto)
+        g.add(auto)
+        winlock_row = Adw.SwitchRow(title="Lock the Windows key")
+
+        def toggle_winlock(f, _p):
+            if not busy[0]:
+                conf["win_lock"] = f.get_active()
+                save_later()
+
+        winlock_row.connect("notify::active", toggle_winlock)
+        g.add(winlock_row)
+        mode_page.add(g)
+        g = Adw.PreferencesGroup(title="Graphics card")
+        gpu_labels = []
+        for n in ("Load", "Clock", "Memory", "Power"):
+            f = Adw.ActionRow(title=n)
+            x = Gtk.Label(label="—", css_classes=["numeric", "dim-label"])
+            f.add_suffix(x)
+            g.add(f)
+            gpu_labels.append(x)
+        mode_page.add(g)
+        polling = [False]
+
+        def poll_gpu():
+            if polling[0] or not mode_page.get_mapped():
+                return
+
+            def gpu_done(p, res):
+                polling[0] = False
+                try:
+                    _ok, output, _e = p.communicate_utf8_finish(res)
+                except GLib.Error:
+                    output = ""
+                for x, t in zip(gpu_labels, gpu_texts(output or "")):
+                    x.set_label(t)
+
+            try:
+                p = Gio.Subprocess.new(GPU, Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE)
+            except GLib.Error:
+                return
+            polling[0] = True
+            p.communicate_utf8_async(None, None, gpu_done)
+
+        def sync_widgets():
+            refresh()
+            busy[0] = True
+            combo.set_selected(list(FAN_PROFILES).index(fans["profile"]))
+            mode_buttons[conf["usage"]].set_active(True)
+            auto.set_active(conf["auto_battery"])
+            winlock_row.set_active(conf["win_lock"])
+            busy[0] = False
+            show_curve()
+
+        def reload_conf():
+            """Pick up changes made by the daemon or the command line."""
+            m = stamp()
+            if pending[0] or m == loaded_stamp[0]:
+                return
+            loaded_stamp[0] = m
+            fresh = load_conf()
+            light.update(fresh.pop("lights"))
+            fans.update(fresh.pop("fans"))
+            conf.update(fresh)
+            fill_profiles()
+            sync_widgets()
+
+        # ---- window
+        stack_view = Adw.ViewStack()
+        for p, i, n in ((mode_page, "power-profile-performance-symbolic", "Modes"), (lights, "input-keyboard-symbolic", "Lights"), (fan_page, "weather-windy-symbolic", "Fans")):
+            stack_view.add_titled_with_icon(p, n, n, i)
+
+        def refresh_sensors():
+            reload_conf()
+            poll_gpu()
+            if {light["mode"], light["logo_mode"]} & {"theme", "wallpaper"}:
+                effective[0] = resolve(light)
+                canvas.queue_draw()
+            try:
+                t, r = sensors()
+                for (a, b), x, y in zip(rows, t, r):
+                    a.set_label(f"{x} °C")
+                    b.set_label(f"{y} rpm" if y else "stopped")
+            except OSError:
+                for a, b in rows:
+                    a.set_label("—")
+                    b.set_label("no module")
+            return True
+
+        def animate():
+            if canvas.get_mapped() and {light["mode"], light["logo_mode"]} & {"breathe", "cycle", "spectrum"}:
+                canvas.queue_draw()
+            return True
+
+        mode_page.connect("map", lambda *_: poll_gpu())
+        sync_widgets()
+        refresh_sensors()
+        timers = [GLib.timeout_add_seconds(2, refresh_sensors), GLib.timeout_add(60, animate)]
+        toolbar = Adw.ToolbarView(content=stack_view)
+        toolbar.add_top_bar(Adw.HeaderBar(title_widget=Adw.ViewSwitcher(stack=stack_view, policy=Adw.ViewSwitcherPolicy.WIDE)))
+        w = Adw.ApplicationWindow(application=app, title="Control R16", default_width=640, default_height=880, content=toolbar)
+
+        def on_close(*_):
+            while timers:
+                GLib.source_remove(timers.pop())
+            if pending[0]:
+                GLib.source_remove(pending[0])
+                pending[0] = 0
+                save_conf(conf)
+            return False
+        w.connect("close-request", on_close)
+        w.present()
+
+    app = Adw.Application(application_id="com.juliordz.ControlR16")
+    app.connect("activate", on_activate)
+    app.run([])
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    s = p.add_subparsers(dest="cmd")
+    l = s.add_parser("light", help="change lights")
+    l.add_argument("color", nargs="?")
+    l.add_argument("--zone", choices=[*ZONES, "keyboard", "logo", "all"], default="all")
+    l.add_argument("--mode", choices=EFFECTS)
+    l.add_argument("--brightness", type=int, choices=(0, 1, 2))
+    v = s.add_parser("fan", help="choose a profile")
+    v.add_argument("profile", choices=FAN_PROFILES)
+    q = s.add_parser("profile", help="use a color profile; lists them without a name")
+    q.add_argument("name", nargs="?")
+    q = s.add_parser("mode", help="use a usage mode; prints the current one without a name")
+    q.add_argument("name", nargs="?", choices=MODES)
+    s.add_parser("status", help="temperatures, rpm and GPU")
+    q = s.add_parser("win", help="lock or unlock the Windows key")
+    q.add_argument("status", choices=("lock", "unlock"))
+    q = s.add_parser("project", help="choose which displays to use")
+    q.add_argument("layout", nargs="?", choices=LAYOUTS)
+    s.add_parser("shortcuts", help="add the display and calculator keys to COSMIC")
+    s.add_parser("airplane", help="toggle airplane mode")
+    s.add_parser("breath", help="measure the breath so that Spectrum does not flicker")
+    s.add_parser("keys", help="show what each Fn key sends")
+    s.add_parser("calibrate", help="match the right zone by eye")
+    s.add_parser("daemon", help="apply the configuration (used by systemd)")
+    a = p.parse_args()
+    if a.cmd is None:
+        return window()
+    if a.cmd == "daemon":
+        return daemon_loop()
+    if a.cmd == "shortcuts":
+        return shortcuts()
+    if a.cmd in ("airplane", "project"):
+        try:
+            if a.cmd == "airplane":
+                return airplane()
+            return project(a.layout) if a.layout else pick_layout()
+        except (OSError, subprocess.SubprocessError) as e:
+            sys.exit(str(e))
+    if a.cmd == "breath":
+        try:
+            return measure_breath()
+        except OSError as e:
+            sys.exit(str(e))
+    if a.cmd == "keys":
+        return keys()
+    if a.cmd == "calibrate":
+        try:
+            return calibrate()
+        except OSError as e:
+            sys.exit(str(e))
+    if a.cmd == "status":
+        try:
+            for n, t, r in zip(("CPU", "GPU", "SYS"), *sensors()):
+                print(f"{n} {t} °C {r} rpm")
+            try:
+                print("GPU", ", ".join(gpu_texts(subprocess.run(GPU, capture_output=True, text=True, timeout=10).stdout)))
+            except (OSError, subprocess.SubprocessError):
+                pass
+        except OSError as e:
+            sys.exit(str(e))
+        return
+    c = load_conf()
+    if a.cmd == "win":
+        c["win_lock"] = a.status == "lock"
+    elif a.cmd == "mode":
+        if not a.name:
+            return print(c["usage"])
+        use_mode(c, a.name)
+    elif a.cmd == "profile":
+        d = color_profiles(c)
+        if not a.name:
+            return print("\n".join(d))
+        n = next((x for x in d if x.casefold() == a.name.casefold()), None)
+        if not n:
+            p.error("no such profile; run \"r16 profile\" to list them")
+        use_colors(c["lights"], d[n])
+    elif a.cmd == "light":
+        light, logo, on_keyboard = c["lights"], a.zone in ("logo", "all"), a.zone != "logo"
+        if a.color:
+            x = a.color.lstrip("#")
+            if not color_ok(x):
+                p.error("the color must be rrggbb")
+            for z in {"all": [*ZONES, "logo"], "keyboard": ZONES}.get(a.zone, [a.zone]):
+                light[z] = x
+        if a.mode:
+            if logo and a.mode not in LOGO_EFFECTS:
+                p.error("ambilight only works on the keyboard")
+            if logo:
+                light["logo_mode"] = a.mode
+            if on_keyboard:
+                light["mode"] = a.mode
+        if a.brightness is not None:
+            if logo:
+                light["logo_brightness"] = a.brightness
+            if on_keyboard:
+                light["brightness"] = a.brightness
+    else:
+        c["fans"]["profile"] = a.profile
+    save_conf(c)
+
+
+if __name__ == "__main__":
+    main()
