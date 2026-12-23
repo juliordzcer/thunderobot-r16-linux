@@ -2,7 +2,7 @@
 
 Lights, fans, power modes and Fn keys for the **Thunderobot R16** laptop (NLY board) on Linux.
 
-![Lights](docs/lights.png)
+<p align="center"><img src="docs/lights.png" alt="Lights" width="480"></p>
 
 It replaces the parts of Thunderobot's Control Center and HotkeyOSD that only exist on Windows, with a small kernel module (`r16ctl`), a user service and a GTK 4 app.
 
